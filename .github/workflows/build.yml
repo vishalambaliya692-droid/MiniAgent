@@ -1,0 +1,180 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/luo/miniagent
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "MiniAgent"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+              namespace 'com.luo.miniagent'
+              compileSdk 34
+              defaultConfig { applicationId 'com.luo.miniagent'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <application android:label="Mini Agent" android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".DailyReceiver" android:exported="true">
+                      <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+                  </receiver>
+                  <service android:name=".MsgListener" android:exported="true"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/luo/miniagent/Agent.kt <<'EOF'
+          package com.luo.miniagent
+
+          import android.app.*
+          import android.content.*
+          import android.os.Build
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+          import java.util.Calendar
+
+          object Agent {
+              fun prefs(c: Context): SharedPreferences = c.getSharedPreferences("agent", 0)
+
+              fun notify(c: Context, ch: String, id: Int, title: String, text: String) {
+                  val nm = c.getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("daily", "Daily plan", NotificationManager.IMPORTANCE_HIGH))
+                  nm.createNotificationChannel(NotificationChannel("urgent", "Important messages", NotificationManager.IMPORTANCE_HIGH).apply {
+                      enableVibration(true); vibrationPattern = longArrayOf(0, 500, 200, 500, 200, 500)
+                  })
+                  val n = Notification.Builder(c, ch).setSmallIcon(android.R.drawable.ic_dialog_info)
+                      .setContentTitle(title).setContentText(text)
+                      .setStyle(Notification.BigTextStyle().bigText(text)).setAutoCancel(true).build()
+                  nm.notify(id, n)
+              }
+
+              fun dailyText(c: Context): String {
+                  val p = prefs(c)
+                  return "Aaj ka kaam:\n" + p.getString("tasks", "(koi task nahi)") + "\n\nMere rules:\n" + p.getString("rules", "(koi rule nahi)")
+              }
+
+              fun schedule(c: Context) {
+                  val p = prefs(c)
+                  val cal = Calendar.getInstance().apply {
+                      set(Calendar.HOUR_OF_DAY, p.getInt("h", 7)); set(Calendar.MINUTE, p.getInt("m", 0)); set(Calendar.SECOND, 0)
+                      if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1)
+                  }
+                  val am = c.getSystemService(AlarmManager::class.java)
+                  val pi = PendingIntent.getBroadcast(c, 1, Intent(c, DailyReceiver::class.java),
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                  if (Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms())
+                      am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
+                  else am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
+              }
+          }
+
+          class DailyReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  if (i.action != Intent.ACTION_BOOT_COMPLETED) Agent.notify(c, "daily", 1, "Good morning Sir", Agent.dailyText(c))
+                  Agent.schedule(c)
+              }
+          }
+
+          class MsgListener : NotificationListenerService() {
+              private val apps = setOf("com.whatsapp", "com.whatsapp.w4b", "com.google.android.apps.messaging", "com.samsung.android.messaging")
+              override fun onNotificationPosted(sbn: StatusBarNotification) {
+                  if (sbn.packageName !in apps) return
+                  val e = sbn.notification.extras
+                  val title = e.getCharSequence("android.title")?.toString() ?: return
+                  val text = e.getCharSequence("android.text")?.toString() ?: ""
+                  val keys = Agent.prefs(this).getString("keys", "")!!.lowercase().split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                  val all = "$title $text".lowercase()
+                  if (keys.any { all.contains(it) })
+                      Agent.notify(this, "urgent", (System.currentTimeMillis() % 100000).toInt() + 10, "IMPORTANT: $title", text)
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/luo/miniagent/MainActivity.kt <<'EOF'
+          package com.luo.miniagent
+
+          import android.app.Activity
+          import android.app.AlarmManager
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private fun field(hint: String, value: String, multi: Boolean = true) = EditText(this).apply {
+                  this.hint = hint; setText(value)
+                  inputType = if (multi) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE else InputType.TYPE_CLASS_TEXT
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                  val p = Agent.prefs(this)
+                  val tasks = field("Aaj ke tasks (ek line = ek task)", p.getString("tasks", "")!!)
+                  val rules = field("Mere rules (ek line = ek rule)", p.getString("rules", "")!!)
+                  val keys = field("Important keywords/naam, comma se (urgent, Maa, exam)", p.getString("keys", "urgent")!!, false)
+                  val time = field("Subah alert time HH:MM (24h)", "%02d:%02d".format(p.getInt("h", 7), p.getInt("m", 0)), false)
+                  val save = Button(this).apply { text = "Save" }
+                  val access = Button(this).apply { text = "Message access allow karo" }
+                  val test = Button(this).apply { text = "Test alert" }
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setPadding(40, 80, 40, 40)
+                      listOf<android.view.View>(tasks, rules, keys, time, save, access, test).forEach { addView(it) }
+                  }
+                  setContentView(ScrollView(this).apply { addView(col) })
+                  save.setOnClickListener {
+                      val hm = time.text.toString().split(":")
+                      val h = hm.getOrNull(0)?.trim()?.toIntOrNull()?.coerceIn(0, 23) ?: 7
+                      val m = hm.getOrNull(1)?.trim()?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+                      p.edit().putString("tasks", tasks.text.toString()).putString("rules", rules.text.toString())
+                          .putString("keys", keys.text.toString()).putInt("h", h).putInt("m", m).apply()
+                      if (Build.VERSION.SDK_INT >= 31 && !getSystemService(AlarmManager::class.java).canScheduleExactAlarms())
+                          startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM))
+                      Agent.schedule(this)
+                      Toast.makeText(this, "Saved. Roz %02d:%02d par alert aayega".format(h, m), Toast.LENGTH_LONG).show()
+                  }
+                  access.setOnClickListener { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+                  test.setOnClickListener {
+                      Agent.notify(this, "daily", 1, "Test: Aaj ka plan", Agent.dailyText(this))
+                      Agent.notify(this, "urgent", 2, "IMPORTANT: Test", "Aise important message ka alert aayega")
+                  }
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v3
+        with: { gradle-version: 8.7 }
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: MiniAgent-apk, path: app/build/outputs/apk/debug/app-debug.apk }
